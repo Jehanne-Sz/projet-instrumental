@@ -1,0 +1,821 @@
+import math
+import os
+import random
+import subprocess
+import threading
+import time
+
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|threads;1"
+
+import cv2
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+import numpy as np
+
+RTSP_IN = "rtsp://localhost:8554/cam"
+RTSP_OUT = "rtsp://localhost:8554/processed"
+W, H, FPS = 1280, 720, 20
+MODEL_PATH = "gesture_recognizer.task"
+MIN_CONFIDENCE = 0.35
+
+CYCLE_EFFECTS = [
+    "duotone",
+    "ink",
+    "toonify",
+    "emboss",
+    "negative",
+    "edge_detect",
+]
+
+# Les 21 liaisons standard de la main MediaPipe (phalanges et paume)
+HAND_CONNECTIONS = [
+    # Pouce
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    # Index
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    # Majeur
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    # Annulaire
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    # Auriculaire
+    (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
+]
+
+
+def _dist2d(p1, p2):
+    return math.hypot(p1.x - p2.x, p1.y - p2.y)
+
+
+def get_handedness_label(res, hand_idx, lm):
+    """
+    Retourne 'Left' ou 'Right' pour la main d'indice hand_idx.
+    Priorise res.handedness fourni par MediaPipe, avec repli géométrique.
+    """
+    if res.handedness and hand_idx < len(res.handedness) and res.handedness[hand_idx]:
+        cat = res.handedness[hand_idx][0]
+        if cat.category_name in ("Left", "Right"):
+            return cat.category_name
+
+    if lm[5].x < lm[17].x:
+        return "Left"
+    return "Right"
+
+
+def get_finger_states(lm):
+    """
+    Retourne l'état d'extension de chaque doigt (index, majeur, annulaire, auriculaire),
+    la compacité latérale entre les 4 doigts longs et l'angle d'orientation de l'index.
+    """
+    palm_size = max(_dist2d(lm[0], lm[9]), 1e-4)
+
+    fingers = {}
+    finger_specs = {
+        "index": (8, 6, 5),
+        "middle": (12, 10, 9),
+        "ring": (16, 14, 13),
+        "pinky": (20, 18, 17),
+    }
+    for name, (tip_i, pip_i, mcp_i) in finger_specs.items():
+        d_tip_wrist = _dist2d(lm[0], lm[tip_i])
+        d_pip_wrist = _dist2d(lm[0], lm[pip_i])
+        d_tip_mcp = _dist2d(lm[mcp_i], lm[tip_i])
+        d_pip_mcp = _dist2d(lm[mcp_i], lm[pip_i])
+        extended = (
+            (d_tip_wrist > d_pip_wrist * 1.04)
+            and (d_tip_mcp > d_pip_mcp * 1.08)
+            and (lm[tip_i].y < lm[pip_i].y + 0.08 * palm_size)
+        )
+        fingers[name] = extended
+
+    tips = [lm[8], lm[12], lm[16], lm[20]]
+    adjacent_gaps = [
+        _dist2d(tips[0], tips[1]),
+        _dist2d(tips[1], tips[2]),
+        _dist2d(tips[2], tips[3]),
+    ]
+    avg_gap_norm = (sum(adjacent_gaps) / len(adjacent_gaps)) / palm_size
+    four_fingers_closed = avg_gap_norm < 0.22
+
+    dx = lm[8].x - lm[5].x
+    dy = lm[8].y - lm[5].y
+    angle_deg = math.degrees(math.atan2(dy, dx))
+
+    return fingers, four_fingers_closed, avg_gap_norm, angle_deg, palm_size
+
+
+def is_wide_open_palm(lm):
+    """
+    Vérifie que la main gauche affiche une paume grande ouverte :
+    les 4 doigts longs déployés + écartés entre eux + pouce nettement ouvert.
+    """
+    fingers, _, avg_gap_norm, _, palm_size = get_finger_states(lm)
+    all_four_up = (
+        fingers["index"]
+        and fingers["middle"]
+        and fingers["ring"]
+        and fingers["pinky"]
+    )
+    thumb_spread = _dist2d(lm[4], lm[17]) / palm_size
+    index_pinky_spread = _dist2d(lm[8], lm[20]) / palm_size
+
+    return (
+        all_four_up
+        and avg_gap_norm > 0.22
+        and thumb_spread > 0.85
+        and index_pinky_spread > 0.65
+    )
+
+
+def get_whole_hand_horizontal_vector(lm):
+    """
+    Calcule le vecteur horizontal global de la main (du poignet 0 vers le centre de la paume/majeur).
+    Retourne (dx, dy, direction) ou (0.0, 0.0, None) si la main n'est pas orientée latéralement.
+    """
+    hand_front_x = (lm[5].x + lm[9].x + lm[13].x + lm[17].x + lm[12].x) / 5.0
+    hand_front_y = (lm[5].y + lm[9].y + lm[13].y + lm[17].y + lm[12].y) / 5.0
+
+    dx = hand_front_x - lm[0].x
+    dy = hand_front_y - lm[0].y
+    abs_dx = abs(dx)
+    abs_dy = abs(dy)
+
+    if abs_dx > abs_dy * 1.45 and abs_dx > 0.08:
+        direction = "right" if dx > 0 else "left"
+        return dx, dy, direction
+    return dx, dy, None
+
+
+def get_index_side_direction(lm):
+    """
+    Retourne 'right' ou 'left' uniquement lorsque l'index pointe nettement sur le côté
+    et que les autres doigts longs (majeur, annulaire, auriculaire) sont repliés.
+    """
+    fingers, _, _, _, _ = get_finger_states(lm)
+    if not (fingers["index"] and not fingers["middle"] and not fingers["ring"] and not fingers["pinky"]):
+        return None
+
+    dx = lm[8].x - lm[5].x
+    dy = lm[8].y - lm[5].y
+    abs_dx = abs(dx)
+    abs_dy = abs(dy)
+
+    if abs_dx > abs_dy * 1.4 and abs_dx > 0.08:
+        return "right" if dx > 0 else "left"
+    return None
+
+
+def classify_custom_pose(lm, mp_gesture_label):
+    """
+    Classe les gestes géométriques de la main droite :
+    - MIDDLE_FINGER : majeur levé seul
+    - POINT_SIDE_INDEX : index pointant nettement sur le côté (déclenche le Pac-Man)
+    - PALM_CLOSED_FINGERS : paume ouverte avec les 4 doigts serrés (pause)
+    - POINT_HORIZONTAL : toute la main pointant à gauche ou à droite (défilement d'effets)
+    - POINT_UP_STRAIGHT : pointage vers le haut sans angle latéral marqué
+    """
+    fingers, four_closed, _, angle_deg, palm_size = get_finger_states(lm)
+    idx_up = fingers["index"]
+    mid_up = fingers["middle"]
+    ring_up = fingers["ring"]
+    pinky_up = fingers["pinky"]
+    all_four_up = idx_up and mid_up and ring_up and pinky_up
+
+    # 1. Majeur levé seul
+    if mid_up and not idx_up and not ring_up and not pinky_up:
+        return "MIDDLE_FINGER", None
+
+    # 2. Index pointant sur le côté -> Pac-Man uniquement
+    index_dir = get_index_side_direction(lm)
+    if index_dir is not None:
+        return "POINT_SIDE_INDEX", index_dir
+
+    # 3. Paume ouverte avec les 4 doigts serrés (pause, détection assouplie)
+    thumb_index_spread = _dist2d(lm[4], lm[8]) / palm_size
+    if all_four_up and four_closed and thumb_index_spread > 0.28:
+        return "PALM_CLOSED_FINGERS", None
+
+    # 4. Toute la main pointant à droite ou à gauche -> défilement d'effets
+    _, _, horiz_dir = get_whole_hand_horizontal_vector(lm)
+    if horiz_dir is not None and mp_gesture_label != "Closed_Fist":
+        return "POINT_HORIZONTAL", horiz_dir
+
+    # 5. Pointage vers le haut sans angle latéral marqué
+    if mp_gesture_label == "Pointing_Up" or (
+        idx_up and not mid_up and not ring_up and not pinky_up and abs(angle_deg + 90.0) < 25.0
+    ):
+        return "POINT_UP_STRAIGHT", None
+
+    return None, None
+
+
+def draw_hand_skeleton(img_bgr, hand_landmarks, role_tag=None):
+    """Dessine les 21 articulations et les phalanges sur une image BGR."""
+    h, w = img_bgr.shape[:2]
+    pts = [(int(lm.x * w), int(lm.y * h)) for lm in hand_landmarks]
+
+    for start_idx, end_idx in HAND_CONNECTIONS:
+        cv2.line(img_bgr, pts[start_idx], pts[end_idx], (0, 255, 255), 2)
+
+    for idx, (px, py) in enumerate(pts):
+        rayon = 5 if idx in (0, 4, 8, 12, 16, 20) else 3
+        couleur = (0, 0, 255) if idx in (4, 8, 12, 16, 20) else (255, 255, 0)
+        cv2.circle(img_bgr, (px, py), rayon, couleur, -1)
+
+    if role_tag and pts:
+        wx, wy = pts[0]
+        cv2.putText(
+            img_bgr,
+            role_tag,
+            (max(10, wx - 35), min(h - 15, wy + 25)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            2,
+        )
+
+
+class StreamReader(threading.Thread):
+    def __init__(self, url):
+        super().__init__(daemon=True)
+        self.url = url
+        self.cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.frame = None
+        self.lock = threading.Lock()
+        self.running = True
+        self.start()
+
+    def run(self):
+        while self.running:
+            if not self.cap.isOpened():
+                time.sleep(0.5)
+                self.cap.open(self.url, cv2.CAP_FFMPEG)
+                continue
+            ok, f = self.cap.read()
+            if ok and f is not None:
+                with self.lock:
+                    self.frame = f
+            else:
+                time.sleep(0.02)
+
+    def read(self):
+        with self.lock:
+            return None if self.frame is None else self.frame.copy()
+
+    def stop(self):
+        self.running = False
+        self.cap.release()
+
+
+def start_publisher():
+    cmd = [
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{W}x{H}",
+        "-r",
+        str(FPS),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-g",
+        str(FPS),
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "rtsp",
+        "-rtsp_transport",
+        "tcp",
+        RTSP_OUT,
+    ]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+
+
+def stop_publisher(pub):
+    if pub is None:
+        return None
+    if pub.stdin:
+        try:
+            pub.stdin.close()
+        except Exception:
+            pass
+    try:
+        pub.wait(timeout=2)
+    except Exception:
+        pub.kill()
+    return None
+
+
+def digital_zoom(img, zoom, cx=0.5, cy=0.5):
+    if zoom <= 1.01:
+        return img
+    h, w = img.shape[:2]
+    cw, ch = int(w / zoom), int(h / zoom)
+    x0 = int(np.clip(cx * w - cw / 2, 0, w - cw))
+    y0 = int(np.clip(cy * h - ch / 2, 0, h - ch))
+    return cv2.resize(img[y0 : y0 + ch, x0 : x0 + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def apply_effect(img_bgr, effect_name):
+    if effect_name == "none":
+        return img_bgr
+    if effect_name == "gray":
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    if effect_name == "pink":
+        pink_overlay = np.full_like(img_bgr, (185, 95, 255), dtype=np.uint8)
+        return cv2.addWeighted(img_bgr, 0.62, pink_overlay, 0.38, 0)
+    if effect_name == "duotone":
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        c_low = np.array([200.0, 50.0, 20.0], dtype=np.float32)
+        c_high = np.array([80.0, 220.0, 255.0], dtype=np.float32)
+        out = (1.0 - gray[..., None]) * c_low + gray[..., None] * c_high
+        return np.clip(out, 0, 255).astype(np.uint8)
+    if effect_name == "ink":
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        blur = cv2.medianBlur(gray, 5)
+        edges = cv2.adaptiveThreshold(
+            blur, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 9, 4
+        )
+        ink_bg = np.full_like(img_bgr, (235, 245, 250), dtype=np.uint8)
+        mask = (edges == 0)[..., None]
+        return np.where(mask, (15, 15, 20), ink_bg).astype(np.uint8)
+    if effect_name == "toonify":
+        smooth = cv2.bilateralFilter(img_bgr, d=9, sigmaColor=75, sigmaSpace=75)
+        quant = (smooth // 42) * 42 + 21
+        gray = cv2.cvtColor(smooth, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 80, 160)
+        edges_thick = cv2.dilate(edges, np.ones((2, 2), np.uint8), iterations=1)
+        out = np.clip(quant, 0, 255).astype(np.uint8)
+        out[edges_thick > 0] = (10, 10, 10)
+        return out
+    if effect_name == "emboss":
+        kernel = np.array([[-2, -1, 0], [-1, 1, 1], [0, 1, 2]], dtype=np.float32)
+        emb = cv2.filter2D(img_bgr, -1, kernel) + 128
+        return np.clip(emb, 0, 255).astype(np.uint8)
+    if effect_name == "negative":
+        return cv2.bitwise_not(img_bgr)
+    if effect_name == "edge_detect":
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blur, 60, 150)
+        return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+    return img_bgr
+
+
+def draw_heart(img, cx, cy, size, color):
+    """Dessine un cœur centré en (cx, cy) de taille donnée."""
+    pts = []
+    for deg in range(0, 360, 12):
+        rad = math.radians(deg)
+        hx = 16.0 * (math.sin(rad) ** 3) / 16.0
+        hy = -(
+            13.0 * math.cos(rad)
+            - 5.0 * math.cos(2.0 * rad)
+            - 2.0 * math.cos(3.0 * rad)
+            - math.cos(4.0 * rad)
+        ) / 16.0
+        pts.append([int(cx + hx * size), int(cy + hy * size)])
+    arr = np.array(pts, dtype=np.int32)
+    cv2.fillPoly(img, [arr], color)
+
+
+def update_and_draw_heart_bubbles(img, bubbles, dt, spawning_active):
+    """Met à jour et dessine les bulles avec cœurs qui remontent l'écran."""
+    if spawning_active and random.random() < min(1.0, dt * 10.0):
+        bubbles.append(
+            {
+                "x": random.uniform(80, W - 80),
+                "y": float(H + 35),
+                "vy": random.uniform(100.0, 190.0),
+                "r": random.randint(18, 34),
+                "phase": random.uniform(0, 2 * math.pi),
+                "color": random.choice(
+                    [
+                        (140, 120, 255),
+                        (210, 110, 255),
+                        (160, 160, 255),
+                        (235, 130, 240),
+                    ]
+                ),
+            }
+        )
+
+    alive = []
+    for b in bubbles:
+        b["y"] -= b["vy"] * dt
+        b["phase"] += dt * 4.0
+        bx = int(b["x"] + math.sin(b["phase"]) * 12.0)
+        by = int(b["y"])
+        r = b["r"]
+
+        if by + r < 0:
+            continue
+
+        overlay = img.copy()
+        cv2.circle(overlay, (bx, by), r, (255, 220, 245), -1)
+        cv2.addWeighted(overlay, 0.35, img, 0.65, 0, img)
+        cv2.circle(img, (bx, by), r, b["color"], 2)
+        draw_heart(img, bx, by + 2, int(r * 0.62), b["color"])
+        alive.append(b)
+
+    bubbles[:] = alive
+
+
+def update_and_draw_pacman(img, pacman, dt):
+    """Anime un Pac-Man sortant vers la droite ou la gauche jusqu'à sortir de l'écran."""
+    if pacman is None:
+        return None
+
+    direction = pacman["dir"]
+    speed = pacman["speed"]
+    radius = pacman["radius"]
+    pacman["x"] += speed * dt if direction == "right" else -speed * dt
+    pacman["mouth_phase"] += dt * 16.0
+
+    cx = int(pacman["x"])
+    cy = int(pacman["y"])
+
+    if direction == "right" and cx - radius > W:
+        return None
+    if direction == "left" and cx + radius < 0:
+        return None
+
+    mouth_deg = 12.0 + 30.0 * abs(math.sin(pacman["mouth_phase"]))
+    base_angle = 0.0 if direction == "right" else 180.0
+    start_ang = base_angle + mouth_deg
+    end_ang = base_angle + 360.0 - mouth_deg
+
+    cv2.ellipse(img, (cx, cy), (radius, radius), 0, start_ang, end_ang, (0, 230, 255), -1)
+    cv2.ellipse(img, (cx, cy), (radius, radius), 0, start_ang, end_ang, (0, 140, 200), 2)
+
+    eye_x = cx + (radius // 4 if direction == "right" else -radius // 4)
+    eye_y = cy - radius // 2
+    cv2.circle(img, (eye_x, eye_y), max(4, radius // 8), (20, 20, 20), -1)
+
+    return pacman
+
+
+def draw_referee_meme(img):
+    """Dessine un arbitre de football avec carton rouge style mème propre et compact."""
+    box_w, box_h = 220, 250
+    x1 = W - box_w - 24
+    y1 = H - box_h - 32
+    x2 = x1 + box_w
+    y2 = y1 + box_h
+
+    panel = img.copy()
+    cv2.rectangle(panel, (x1, y1), (x2, y2), (22, 24, 30), -1)
+    cv2.addWeighted(panel, 0.88, img, 0.12, 0, img)
+    cv2.rectangle(img, (x1, y1), (x2, y2), (55, 55, 235), 2)
+
+    cv2.rectangle(img, (x1, y1), (x2, y1 + 34), (45, 45, 210), -1)
+    cv2.putText(
+        img,
+        "VAR / RED CARD",
+        (x1 + 14, y1 + 23),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.62,
+        (255, 255, 255),
+        2,
+    )
+
+    hx, hy = x1 + 78, y1 + 92
+    cv2.circle(img, (hx, hy), 28, (205, 222, 245), -1)
+    cv2.circle(img, (hx, hy), 28, (40, 40, 45), 2)
+    cv2.ellipse(img, (hx, hy - 14), (30, 10), 0, 180, 360, (35, 35, 40), -1)
+    cv2.line(img, (hx - 28, hy - 14), (hx + 34, hy - 14), (35, 35, 40), 3)
+    cv2.circle(img, (hx - 9, hy + 1), 3, (25, 25, 25), -1)
+    cv2.circle(img, (hx + 9, hy + 1), 3, (25, 25, 25), -1)
+    cv2.line(img, (hx - 15, hy - 6), (hx - 4, hy - 2), (25, 25, 25), 2)
+    cv2.line(img, (hx + 15, hy - 6), (hx + 4, hy - 2), (25, 25, 25), 2)
+    cv2.line(img, (hx - 7, hy + 13), (hx + 7, hy + 13), (35, 35, 35), 2)
+
+    bx1, by1 = hx - 34, hy + 28
+    bx2, by2 = hx + 34, y2 - 14
+    cv2.rectangle(img, (bx1, by1), (bx2, by2), (245, 245, 245), -1)
+    for stripe_x in range(bx1, bx2, 14):
+        cv2.rectangle(img, (stripe_x, by1), (min(stripe_x + 6, bx2), by2), (30, 30, 35), -1)
+    cv2.rectangle(img, (bx1, by1), (bx2, by2), (210, 210, 215), 1)
+
+    cx1, cy1 = x2 - 64, y1 + 66
+    cx2, cy2 = x2 - 20, y1 + 124
+    cv2.circle(img, (cx1 + 10, cy2 + 8), 8, (205, 222, 245), -1)
+    cv2.rectangle(img, (cx1, cy1), (cx2, cy2), (35, 35, 240), -1)
+    cv2.rectangle(img, (cx1, cy1), (cx2, cy2), (255, 255, 255), 2)
+
+    cv2.putText(
+        img,
+        "OUT!",
+        (x1 + 118, y2 - 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (70, 70, 255),
+        2,
+    )
+
+
+def main():
+    options = vision.GestureRecognizerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+    )
+    recognizer = vision.GestureRecognizer.create_from_options(options)
+    reader = StreamReader(RTSP_IN)
+    pub = start_publisher()
+
+    zoom = 1.0
+    cx, cy = 0.5, 0.5
+    paused = False
+    frozen_frame = None
+
+    pause_candidate_since = None
+    last_pause_toggle = 0.0
+
+    pacman_candidate_since = None
+    last_pacman_spawn_time = 0.0
+
+    point_h_candidate_since = None
+    point_h_last_dir = None
+    last_cycle_time = 0.0
+    effect_cycle_idx = 0
+
+    gray_until = 0.0
+    pink_until = 0.0
+    referee_until = 0.0
+
+    rotate_180 = False
+    last_toggle_time = 0.0
+
+    heart_bubbles = []
+    pacman_anim = None
+
+    t0 = time.monotonic()
+    last_ts_ms = 0
+    prev_loop_time = time.monotonic()
+
+    try:
+        while True:
+            now = time.monotonic()
+            dt = min(now - prev_loop_time, 0.1)
+            prev_loop_time = now
+
+            frame = reader.read()
+            if frame is None:
+                time.sleep(0.01)
+                continue
+
+            if frame.shape[1] != W or frame.shape[0] != H:
+                frame = cv2.resize(frame, (W, H))
+
+            frame = cv2.flip(frame, 1)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_small = cv2.resize(rgb, (640, 360), interpolation=cv2.INTER_LINEAR)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=mp_small)
+
+            ts_ms = int((now - t0) * 1000)
+            if ts_ms <= last_ts_ms:
+                ts_ms = last_ts_ms + 1
+            last_ts_ms = ts_ms
+
+            res = recognizer.recognize_for_video(mp_img, ts_ms)
+
+            nb_hands = len(res.hand_landmarks) if res.hand_landmarks else 0
+
+            right_hand_idx = None
+            right_hand_lm = None
+            left_hand_idx = None
+            left_hand_lm = None
+
+            if res.hand_landmarks:
+                for idx, h_lm in enumerate(res.hand_landmarks):
+                    handed = get_handedness_label(res, idx, h_lm)
+                    if handed == "Right" and right_hand_lm is None:
+                        right_hand_idx = idx
+                        right_hand_lm = h_lm
+                    elif handed == "Left" and left_hand_lm is None:
+                        left_hand_idx = idx
+                        left_hand_lm = h_lm
+
+            left_palm_wide_open = left_hand_lm is not None and is_wide_open_palm(left_hand_lm)
+            commands_enabled = left_palm_wide_open and (right_hand_lm is not None)
+
+            gesture_label = "None"
+            custom_label = None
+            custom_extra = None
+            top_score = 0.0
+
+            if right_hand_idx is not None:
+                if (
+                    res.gestures
+                    and right_hand_idx < len(res.gestures)
+                    and res.gestures[right_hand_idx]
+                ):
+                    top = res.gestures[right_hand_idx][0]
+                    top_score = float(top.score)
+                    if top_score >= MIN_CONFIDENCE:
+                        gesture_label = top.category_name
+
+                custom_label, custom_extra = classify_custom_pose(right_hand_lm, gesture_label)
+
+            if not commands_enabled:
+                pause_candidate_since = None
+                pacman_candidate_since = None
+                point_h_candidate_since = None
+                point_h_last_dir = None
+            else:
+                # --- Pause (4 doigts serrés tenus 0.10s) & Reprise (Thumb_Up) ---
+                if not paused and custom_label == "PALM_CLOSED_FINGERS":
+                    if pause_candidate_since is None:
+                        pause_candidate_since = now
+                    elif (now - pause_candidate_since) >= 0.10 and (now - last_pause_toggle) > 0.6:
+                        paused = True
+                        frozen_frame = frame.copy()
+                        pause_candidate_since = None
+                        last_pause_toggle = now
+                else:
+                    pause_candidate_since = None
+
+                if paused and gesture_label == "Thumb_Up" and (now - last_pause_toggle) > 0.4:
+                    paused = False
+                    frozen_frame = None
+                    pause_candidate_since = None
+                    last_pause_toggle = now
+
+                # --- Suivi du maintien de l'index pointant sur le côté pour Pac-Man (0.15s) ---
+                if custom_label == "POINT_SIDE_INDEX" and custom_extra in ("left", "right"):
+                    if pacman_candidate_since is None:
+                        pacman_candidate_since = now
+                else:
+                    pacman_candidate_since = None
+
+                # --- Suivi du maintien de toute la main pointant à gauche/droite (0.15s) ---
+                if custom_label == "POINT_HORIZONTAL" and custom_extra in ("left", "right"):
+                    if point_h_candidate_since is None or point_h_last_dir != custom_extra:
+                        point_h_candidate_since = now
+                        point_h_last_dir = custom_extra
+                else:
+                    point_h_candidate_since = None
+                    point_h_last_dir = None
+
+                if not paused:
+                    if gesture_label == "Thumb_Down":
+                        zoom = 1.0
+                        cx, cy = 0.5, 0.5
+                        effect_cycle_idx = 0
+                        last_cycle_time = 0.0
+                        gray_until = 0.0
+                        pink_until = 0.0
+                        referee_until = 0.0
+                        rotate_180 = False
+                        heart_bubbles.clear()
+                        pacman_anim = None
+                    else:
+                        hand_center = right_hand_lm[9]
+                        hx, hy = float(hand_center.x), float(hand_center.y)
+
+                        # Zoom / Dézoom progressif centré sur la main droite
+                        if gesture_label == "Closed_Fist":
+                            cx, cy = hx, hy
+                            zoom = min(zoom + 0.05, 4.0)
+                        elif (
+                            custom_label != "PALM_CLOSED_FINGERS"
+                            and custom_label != "POINT_SIDE_INDEX"
+                            and gesture_label == "Open_Palm"
+                        ):
+                            cx, cy = hx, hy
+                            zoom = max(zoom - 0.08, 1.0)
+
+                        # Rotation 180° (Victory)
+                        if gesture_label == "Victory" and (now - last_toggle_time) > 1.0:
+                            last_toggle_time = now
+                            rotate_180 = not rotate_180
+
+                        # Défilement avant (+1) / arrière (-1) des effets avec 2s entre chaque changement
+                        if (
+                            custom_label == "POINT_HORIZONTAL"
+                            and custom_extra in ("left", "right")
+                            and point_h_candidate_since is not None
+                            and (now - point_h_candidate_since) >= 0.15
+                            and (now - last_cycle_time) >= 2.0
+                        ):
+                            last_cycle_time = now
+                            delta = 1 if custom_extra == "right" else -1
+                            effect_cycle_idx = (effect_cycle_idx + delta) % len(CYCLE_EFFECTS)
+
+                        # Pointage vers le haut sans angle latéral marqué -> gray pendant 5s
+                        if custom_label == "POINT_UP_STRAIGHT":
+                            gray_until = now + 5.0
+
+                        # ILoveYou -> pink immédiat pendant 5s + bulles avec cœurs
+                        if gesture_label == "ILoveYou":
+                            pink_until = now + 5.0
+
+                        # Index pointant sur le côté -> Pac-Man sortant dans la direction de l'index
+                        if (
+                            custom_label == "POINT_SIDE_INDEX"
+                            and custom_extra in ("left", "right")
+                            and pacman_candidate_since is not None
+                            and (now - pacman_candidate_since) >= 0.15
+                            and (now - last_pacman_spawn_time) > 1.2
+                        ):
+                            p_dir = custom_extra
+                            index_px_x = float(right_hand_lm[8].x * W)
+                            index_px_y = float(np.clip(right_hand_lm[8].y * H, 100, H - 100))
+                            radius = 48
+                            start_x = index_px_x + radius if p_dir == "right" else index_px_x - radius
+                            pacman_anim = {
+                                "x": start_x,
+                                "y": index_px_y,
+                                "dir": p_dir,
+                                "speed": 480.0,
+                                "radius": radius,
+                                "mouth_phase": 0.0,
+                            }
+                            last_pacman_spawn_time = now
+
+                        # Majeur levé seul -> arbitre carton rouge style mème pendant 2.5s
+                        if custom_label == "MIDDLE_FINGER":
+                            referee_until = now + 2.5
+
+            # --- Composition de l'image de sortie ---
+            base_img = frozen_frame if (paused and frozen_frame is not None) else frame
+            out = digital_zoom(base_img, zoom, cx, cy)
+
+            active_effect = "none"
+            if now < pink_until:
+                active_effect = "pink"
+            elif now < gray_until:
+                active_effect = "gray"
+            elif last_cycle_time > 0.0:
+                active_effect = CYCLE_EFFECTS[effect_cycle_idx]
+
+            out = apply_effect(out, active_effect)
+
+            if rotate_180:
+                out = cv2.rotate(out, cv2.ROTATE_180)
+
+            if not rotate_180 and zoom <= 1.01 and res.hand_landmarks:
+                if right_hand_lm is not None:
+                    draw_hand_skeleton(out, right_hand_lm, "R-CMD")
+                if left_hand_lm is not None:
+                    draw_hand_skeleton(out, left_hand_lm, "L-OPEN" if left_palm_wide_open else "L-WAIT")
+
+            spawning_hearts = (not paused) and (now < pink_until)
+            if spawning_hearts or heart_bubbles:
+                update_and_draw_heart_bubbles(out, heart_bubbles, dt, spawning_hearts)
+
+            if pacman_anim is not None:
+                pacman_anim = update_and_draw_pacman(out, pacman_anim, dt)
+
+            if now < referee_until:
+                draw_referee_meme(out)
+
+            rot_txt = "ON" if rotate_180 else "OFF"
+            pause_txt = "PAUSED" if paused else "PLAY"
+            arm_txt = "OPEN" if left_palm_wide_open else "WAIT"
+            disp_gest = custom_label if custom_label else gesture_label
+            status_txt = (
+                f"{pause_txt} | L-PALM:{arm_txt} | zoom x{zoom:.2f} | fx:{active_effect} | "
+                f"rot180:{rot_txt} | hands:{nb_hands} | gest:{disp_gest} ({top_score:.2f})"
+            )
+            cv2.putText(
+                out,
+                status_txt,
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.68,
+                (0, 255, 0) if commands_enabled else (0, 200, 255),
+                2,
+            )
+
+            if pub is None or pub.poll() is not None:
+                pub = start_publisher()
+            if pub.stdin:
+                try:
+                    pub.stdin.write(out.tobytes())
+                except BrokenPipeError:
+                    pub = start_publisher()
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        reader.stop()
+        pub = stop_publisher(pub)
+        recognizer.close()
+
+
+if __name__ == "__main__":
+    main()
